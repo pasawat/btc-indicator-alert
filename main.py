@@ -7,6 +7,7 @@ BINANCE_URLS = [
     "https://" + "binance.com" + "/api/v3/klines",
 ]
 LINE_PUSH_URL = "https://" + "api.line.me" + "/v2/bot/message/push"
+BINANCE_TRADE_URL = "https://" + "binance.com" + "/en/trade/BTC_USDT?type=spot"
 
 SYMBOL = "BTCUSDT"
 INTERVAL = "1d"
@@ -14,7 +15,17 @@ LIMIT = 300
 TH_TZ = timezone(timedelta(hours=7))
 
 
-def fetch_closed_klines():
+def parse_kline(k):
+    return {
+        "open_time_ms": int(k[0]),
+        "close_time_ms": int(k[6]),
+        "high": float(k[2]),
+        "low": float(k[3]),
+        "close": float(k[4]),
+    }
+
+
+def fetch_klines_with_live():
     params = {"symbol": SYMBOL, "interval": INTERVAL, "limit": LIMIT}
     last_err = None
     for url in BINANCE_URLS:
@@ -22,17 +33,9 @@ def fetch_closed_klines():
             r = requests.get(url, params=params, timeout=15)
             r.raise_for_status()
             raw = r.json()
-            closed = raw[:-1]
-            return [
-                {
-                    "open_time_ms": int(k[0]),
-                    "close_time_ms": int(k[6]),
-                    "high": float(k[2]),
-                    "low": float(k[3]),
-                    "close": float(k[4]),
-                }
-                for k in closed
-            ]
+            closed = [parse_kline(k) for k in raw[:-1]]
+            live = parse_kline(raw[-1])
+            return closed, live
         except Exception as e:
             last_err = e
     raise RuntimeError(f"ดึงข้อมูล Binance ไม่สำเร็จ: {last_err}")
@@ -52,6 +55,24 @@ def rma_series(values, period):
     for v in values[1:]:
         out.append(alpha * v + (1.0 - alpha) * out[-1])
     return out
+
+
+def count_streak(keys):
+    current = keys[-1]
+    streak = 0
+    for k in reversed(keys):
+        if k == current:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def fmt_dist_from_close(close_price, level):
+    diff_pct = ((close_price - level) / close_price) * 100.0
+    sign = "+" if diff_pct >= 0 else ""
+    relation = "สูงกว่าเส้น" if diff_pct >= 0 else "ต่ำกว่าเส้น"
+    return f"${level:,.0f} ({relation} {sign}{diff_pct:.2f}%)"
 
 
 def calc_action_zone(bars):
@@ -74,10 +95,33 @@ def calc_action_zone(bars):
             return "orange", "🟠 Orange (เด้งในขาลง)"
         return "yellow", "🟡 Yellow (ดีดแรงในขาลง)"
 
-    now_key, now_label = zone_at(-1)
-    prev_key, prev_label = zone_at(-2)
+    states = [zone_at(i) for i in range(len(bars))]
+    now_key, now_label = states[-1]
+    prev_key, prev_label = states[-2]
     changed = now_key != prev_key
-    return now_key, now_label, prev_label, changed, ema12[-1], ema26[-1]
+    streak_days = count_streak([k for k, _ in states])
+
+    golden_cross = (ema12[-2] <= ema26[-2]) and (ema12[-1] > ema26[-1])
+    green_confirm = (now_key == "green") and (streak_days in {2, 3})
+
+    ema_gap_pct = ((ema12[-1] - ema26[-1]) / ema26[-1]) * 100.0
+    if ema12[-1] > ema26[-1]:
+        ema_trend = f"ขาขึ้น (EMA12 > EMA26, +{ema_gap_pct:.2f}%)"
+    else:
+        ema_trend = f"ขาลง (EMA12 < EMA26, {ema_gap_pct:.2f}%)"
+
+    return (
+        now_key,
+        now_label,
+        prev_label,
+        changed,
+        streak_days,
+        golden_cross,
+        green_confirm,
+        ema12[-1],
+        ema26[-1],
+        ema_trend,
+    )
 
 
 def calc_atr_trailing_stop(bars, fast_len=5, fast_mult=0.5, slow_len=10, slow_mult=2.0):
@@ -131,10 +175,12 @@ def calc_atr_trailing_stop(bars, fast_len=5, fast_mult=0.5, slow_len=10, slow_mu
             return "green", "🟢 Green (ขาขึ้น)"
         return "red", "🔴 Red (ขาลง)"
 
-    now_key, now_label = status_at(-1)
-    prev_key, prev_label = status_at(-2)
+    states = [status_at(i) for i in range(len(bars))]
+    now_key, now_label = states[-1]
+    prev_key, prev_label = states[-2]
     changed = now_key != prev_key
-    return now_key, now_label, prev_label, changed, t1[-1], t2[-1]
+    streak_days = count_streak([k for k, _ in states])
+    return now_key, now_label, prev_label, changed, streak_days, t1[-1], t2[-1]
 
 
 def summarize_combined(az_key, atr_key):
@@ -218,19 +264,49 @@ def section_header(title, changed):
     }
 
 
+def alert_banner(text, bg_color, text_color):
+    return {
+        "type": "box",
+        "layout": "vertical",
+        "backgroundColor": bg_color,
+        "cornerRadius": "6px",
+        "paddingAll": "6px",
+        "margin": "xs",
+        "contents": [
+            {
+                "type": "text",
+                "text": text,
+                "size": "xs",
+                "weight": "bold",
+                "color": text_color,
+                "align": "center",
+                "wrap": True,
+            }
+        ],
+    }
+
+
 def build_flex_message(
     run_th_str,
     candle_close_th_str,
     close_price,
     change_24h_pct,
+    live_price,
+    live_vs_close_pct,
+    live_shift_lines,
     az_now,
     az_prev,
     az_changed,
+    az_streak,
+    golden_cross,
+    green_confirm,
     ema12,
     ema26,
+    ema_trend,
     atr_now,
     atr_prev,
     atr_changed,
+    atr_streak,
     t1,
     t2,
     summary_text,
@@ -239,16 +315,60 @@ def build_flex_message(
 ):
     sign = "+" if change_24h_pct >= 0 else ""
     pct_str = f"{sign}{change_24h_pct:.2f}%"
-    any_changed = az_changed or atr_changed
-    prefix = "🚨 [เปลี่ยนสี] " if any_changed else ""
-    alt_text = f"{prefix}[{run_th_str}] BTCUSDT ${close_price:,.2f} ({pct_str}) | {summary_text}"
+    live_sign = "+" if live_vs_close_pct >= 0 else ""
+    live_pct_str = f"{live_sign}{live_vs_close_pct:.2f}%"
 
-    header_contents = [
+    banners = []
+    alt_tags = []
+
+    if golden_cross:
+        banners.append(
+            alert_banner("Golden Cross: EMA12 ตัดขึ้นเหนือ EMA26", "#DCFCE7", "#14532D")
+        )
+        alt_tags.append("Golden Cross")
+
+    if green_confirm:
+        banners.append(
+            alert_banner(
+                f"ยืนยันสี Green ต่อเนื่องครบวันที่ {az_streak}", "#D1FAE5", "#065F46"
+            )
+        )
+        alt_tags.append(f"Green วันที่ {az_streak}")
+
+    if az_changed or atr_changed:
+        changed_names = []
+        if az_changed:
+            changed_names.append("ActionZone")
+        if atr_changed:
+            changed_names.append("ATR Trail")
+        banners.append(
+            alert_banner(
+                f"สัญญาณเปลี่ยนสี: {' + '.join(changed_names)}", "#FEF08A", "#713F12"
+            )
+        )
+        alt_tags.append("เปลี่ยนสี")
+
+    if live_shift_lines:
+        banners.append(
+            alert_banner(
+                "แท่งสดมีแนวโน้มเปลี่ยนสีตอน 07:00 น. พรุ่งนี้", "#E0E7FF", "#1E3A8A"
+            )
+        )
+        alt_tags.append("แท่งสดลุ้นเปลี่ยนสี")
+
+    prefix = f"[{' | '.join(alt_tags)}] " if alt_tags else ""
+    alt_text = (
+        f"{prefix}[{run_th_str}] BTCUSDT ปิด ${close_price:,.2f} ({pct_str}) "
+        f"| สด ${live_price:,.2f} ({live_pct_str}) | {summary_text}"
+    )
+
+    header_contents = list(banners) + [
         {
             "type": "text",
             "text": f"{run_th_str} น. (เวลาไทย)",
             "size": "xs",
             "color": "#FFFFFFCC",
+            "margin": "sm" if banners else "none",
         },
         {
             "type": "text",
@@ -260,7 +380,7 @@ def build_flex_message(
         },
         {
             "type": "text",
-            "text": f"${close_price:,.2f}  ({pct_str} จากเมื่อวาน)",
+            "text": f"ปิด 07:00 น.: ${close_price:,.2f} ({pct_str})",
             "size": "sm",
             "weight": "bold",
             "color": "#FFFFFF",
@@ -269,41 +389,30 @@ def build_flex_message(
         },
         {
             "type": "text",
-            "text": f"ปิดแท่งล่าสุด: {candle_close_th_str} น.",
+            "text": f"ราคาสดตอนนี้: ${live_price:,.2f} ({live_pct_str} หลังปิดแท่ง)",
+            "size": "xs",
+            "weight": "bold",
+            "color": "#FFFFFFF2",
+            "margin": "xs",
+            "wrap": True,
+        },
+        {
+            "type": "text",
+            "text": f"อ้างอิงแท่งปิดล่าสุด: {candle_close_th_str} น.",
             "size": "xxs",
             "color": "#FFFFFFCC",
             "margin": "xs",
         },
     ]
 
-    if any_changed:
-        changed_names = []
-        if az_changed:
-            changed_names.append("ActionZone")
-        if atr_changed:
-            changed_names.append("ATR Trail")
-        header_contents.insert(
-            0,
-            {
-                "type": "box",
-                "layout": "vertical",
-                "backgroundColor": "#FEF08A",
-                "cornerRadius": "6px",
-                "paddingAll": "6px",
-                "margin": "none",
-                "contents": [
-                    {
-                        "type": "text",
-                        "text": f"สัญญาณเปลี่ยนสี: {' + '.join(changed_names)}",
-                        "size": "xs",
-                        "weight": "bold",
-                        "color": "#713F12",
-                        "align": "center",
-                    }
-                ],
-            },
-        )
-        header_contents[1]["margin"] = "sm"
+    if live_shift_lines:
+        live_box_bg = "#EEF2FF"
+        live_box_title_color = "#3730A3"
+        live_box_body = "\n".join(live_shift_lines)
+    else:
+        live_box_bg = "#F8FAFC"
+        live_box_title_color = "#475569"
+        live_box_body = "หากราคาทรงตัวแถวนี้จนถึง 07:00 น. พรุ่งนี้ ทั้ง 2 ตัวจะยังอยู่สีเดิม"
 
     bubble = {
         "type": "bubble",
@@ -327,8 +436,11 @@ def build_flex_message(
                     "contents": [
                         section_header("1) CDC ActionZone V3", az_changed),
                         kv_row("สถานะล่าสุด", az_now),
+                        kv_row("ต่อเนื่อง", f"วันที่ {az_streak} ในสีปัจจุบัน"),
                         kv_row("วันก่อนหน้า", az_prev),
-                        kv_row("EMA12 / EMA26", f"${ema12:,.0f} / ${ema26:,.0f}"),
+                        kv_row("ทิศทางเส้น EMA", ema_trend),
+                        kv_row("EMA12", f"${ema12:,.0f}"),
+                        kv_row("EMA26 (ระยะห่าง)", fmt_dist_from_close(close_price, ema26)),
                     ],
                 },
                 {"type": "separator", "color": "#E2E8F0"},
@@ -338,8 +450,34 @@ def build_flex_message(
                     "contents": [
                         section_header("2) CDC ATR Trailing Stop V2.1", atr_changed),
                         kv_row("สถานะล่าสุด", atr_now),
+                        kv_row("ต่อเนื่อง", f"วันที่ {atr_streak} ในสีปัจจุบัน"),
                         kv_row("วันก่อนหน้า", atr_prev),
-                        kv_row("Trail1 / Trail2", f"${t1:,.0f} / ${t2:,.0f}"),
+                        kv_row("Trail1", f"${t1:,.0f}"),
+                        kv_row("Trail2 (ระยะห่าง)", fmt_dist_from_close(close_price, t2)),
+                    ],
+                },
+                {
+                    "type": "box",
+                    "layout": "vertical",
+                    "backgroundColor": live_box_bg,
+                    "cornerRadius": "8px",
+                    "paddingAll": "10px",
+                    "contents": [
+                        {
+                            "type": "text",
+                            "text": "แนวโน้มแท่ง 1D ที่กำลังวิ่งอยู่ (ยังไม่ปิดแท่ง)",
+                            "size": "xxs",
+                            "weight": "bold",
+                            "color": live_box_title_color,
+                        },
+                        {
+                            "type": "text",
+                            "text": live_box_body,
+                            "size": "xs",
+                            "color": "#0F172A",
+                            "wrap": True,
+                            "margin": "xs",
+                        },
                     ],
                 },
                 {
@@ -348,11 +486,10 @@ def build_flex_message(
                     "backgroundColor": badge_bg,
                     "cornerRadius": "8px",
                     "paddingAll": "12px",
-                    "margin": "sm",
                     "contents": [
                         {
                             "type": "text",
-                            "text": "สรุปสัญญาณรวม",
+                            "text": "สรุปสัญญาณรวม (ยืนยันจากแท่งปิด 07:00 น.)",
                             "size": "xxs",
                             "weight": "bold",
                             "color": accent_color,
@@ -368,6 +505,26 @@ def build_flex_message(
                         },
                     ],
                 },
+            ],
+        },
+        "footer": {
+            "type": "box",
+            "layout": "vertical",
+            "paddingStart": "16px",
+            "paddingEnd": "16px",
+            "paddingBottom": "14px",
+            "paddingTop": "0px",
+            "contents": [
+                {
+                    "type": "button",
+                    "style": "secondary",
+                    "height": "sm",
+                    "action": {
+                        "type": "uri",
+                        "label": "เปิดคู่เทรด BTC/USDT (Binance)",
+                        "uri": BINANCE_TRADE_URL,
+                    },
+                }
             ],
         },
     }
@@ -397,12 +554,15 @@ def send_line_flex(flex_payload):
 
 
 def main():
-    bars = fetch_closed_klines()
+    bars, live_bar = fetch_klines_with_live()
     last_bar = bars[-1]
     prev_bar = bars[-2]
     close_price = last_bar["close"]
     prev_close = prev_bar["close"]
     change_24h_pct = ((close_price - prev_close) / prev_close) * 100.0
+
+    live_price = live_bar["close"]
+    live_vs_close_pct = ((live_price - close_price) / close_price) * 100.0
 
     now_th = datetime.now(TH_TZ)
     run_th_str = now_th.strftime("%d/%m/%Y %H:%M")
@@ -412,8 +572,32 @@ def main():
     )
     candle_close_th_str = candle_close_th.strftime("%d/%m %H:%M")
 
-    az_key, az_now, az_prev, az_changed, ema12, ema26 = calc_action_zone(bars)
-    atr_key, atr_now, atr_prev, atr_changed, t1, t2 = calc_atr_trailing_stop(bars)
+    (
+        az_key,
+        az_now,
+        az_prev,
+        az_changed,
+        az_streak,
+        golden_cross,
+        green_confirm,
+        ema12,
+        ema26,
+        ema_trend,
+    ) = calc_action_zone(bars)
+    atr_key, atr_now, atr_prev, atr_changed, atr_streak, t1, t2 = calc_atr_trailing_stop(
+        bars
+    )
+
+    bars_with_live = bars + [live_bar]
+    live_az_key, live_az_label, *_ = calc_action_zone(bars_with_live)
+    live_atr_key, live_atr_label, *_ = calc_atr_trailing_stop(bars_with_live)
+
+    live_shift_lines = []
+    if live_az_key != az_key:
+        live_shift_lines.append(f"• ActionZone: {az_now} → {live_az_label}")
+    if live_atr_key != atr_key:
+        live_shift_lines.append(f"• ATR Trail: {atr_now} → {live_atr_label}")
+
     summary_text, accent_color, badge_bg = summarize_combined(az_key, atr_key)
 
     flex_msg = build_flex_message(
@@ -421,14 +605,22 @@ def main():
         candle_close_th_str=candle_close_th_str,
         close_price=close_price,
         change_24h_pct=change_24h_pct,
+        live_price=live_price,
+        live_vs_close_pct=live_vs_close_pct,
+        live_shift_lines=live_shift_lines,
         az_now=az_now,
         az_prev=az_prev,
         az_changed=az_changed,
+        az_streak=az_streak,
+        golden_cross=golden_cross,
+        green_confirm=green_confirm,
         ema12=ema12,
         ema26=ema26,
+        ema_trend=ema_trend,
         atr_now=atr_now,
         atr_prev=atr_prev,
         atr_changed=atr_changed,
+        atr_streak=atr_streak,
         t1=t1,
         t2=t2,
         summary_text=summary_text,
