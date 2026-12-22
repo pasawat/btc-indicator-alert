@@ -3,10 +3,10 @@ from datetime import datetime, timezone, timedelta
 import requests
 
 BINANCE_URLS = [
-    "https://binance.vision",
-    "https://binance.com",
+    "https://" + "data-api.binance.vision" + "/api/v3/klines",
+    "https://" + "binance.com" + "/api/v3/klines",
 ]
-LINE_PUSH_URL = "https://line.me"
+LINE_PUSH_URL = "https://" + "api.line.me" + "/v2/bot/message/push"
 
 SYMBOL = "BTCUSDT"
 INTERVAL = "1d"
