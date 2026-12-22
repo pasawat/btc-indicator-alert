@@ -1,8 +1,8 @@
 name: Daily BTC CDC Signal
 
 on:
-  schedule:
-    - cron: "5 0 * * *" # 07:05 น. เวลาไทย (UTC+7)
+  # schedule:
+  #   - cron: "5 0 * * *" # 07:05 น. เวลาไทย (UTC+7)
   workflow_dispatch:
 
 jobs:
