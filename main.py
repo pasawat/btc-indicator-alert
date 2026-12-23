@@ -1,4 +1,5 @@
 import os
+import time
 from datetime import datetime, timezone, timedelta
 import requests
 
@@ -13,6 +14,7 @@ SYMBOL = "BTCUSDT"
 INTERVAL = "1d"
 LIMIT = 300
 TH_TZ = timezone(timedelta(hours=7))
+RETRY_DELAYS = (5, 10, 15)  # วินาทีที่หน่วงระหว่างรอบ retry
 
 
 def parse_kline(k):
@@ -25,20 +27,53 @@ def parse_kline(k):
     }
 
 
+def validate_klines(closed, live):
+    """ตรวจความถูกต้องของข้อมูลแท่งเทียนก่อนนำไปคำนวณ (เกิดข้อผิดพลาด = ข้อมูลไม่น่าเชื่อถือ)"""
+    if len(closed) < 60:
+        raise ValueError(
+            f"ข้อมูลแท่งเทียนไม่พอ: ได้รับแท่งปิด {len(closed)} แท่ง (ต้องการอย่างน้อย 60 แท่ง)"
+        )
+    times = [b["open_time_ms"] for b in closed] + [live["open_time_ms"]]
+    for i in range(1, len(times)):
+        if times[i] <= times[i - 1]:
+            raise ValueError(
+                f"ลำดับเวลาแท่งเทียนไม่ถูกต้อง: open_time_ms ไม่เรียงจากเก่าไปใหม่แบบเพิ่มขึ้นตลอด (ตำแหน่งที่ {i})"
+            )
+    for b in closed + [live]:
+        if b["close"] <= 0:
+            raise ValueError(f"ราคาปิดผิดปกติ: close ต้องมากกว่า 0 (close={b['close']})")
+        if b["high"] < b["low"]:
+            raise ValueError(
+                f"ข้อมูลแท่งเทียนผิดปกติ: high น้อยกว่า low (high={b['high']}, low={b['low']})"
+            )
+
+
 def fetch_klines_with_live():
     params = {"symbol": SYMBOL, "interval": INTERVAL, "limit": LIMIT}
     last_err = None
-    for url in BINANCE_URLS:
-        try:
-            r = requests.get(url, params=params, timeout=15)
-            r.raise_for_status()
-            raw = r.json()
-            closed = [parse_kline(k) for k in raw[:-1]]
-            live = parse_kline(raw[-1])
-            return closed, live
-        except Exception as e:
-            last_err = e
-    raise RuntimeError(f"ดึงข้อมูล Binance ไม่สำเร็จ: {last_err}")
+    total_rounds = len(RETRY_DELAYS) + 1  # รอบแรก + 3 รอบ retry = รวม 4 รอบ
+    for round_no in range(total_rounds):
+        for url in BINANCE_URLS:
+            try:
+                r = requests.get(url, params=params, timeout=15)
+                r.raise_for_status()
+                raw = r.json()
+                closed = [parse_kline(k) for k in raw[:-1]]
+                live = parse_kline(raw[-1])
+                validate_klines(closed, live)
+                return closed, live
+            except Exception as e:
+                last_err = e
+        if round_no < len(RETRY_DELAYS):
+            delay = RETRY_DELAYS[round_no]
+            print(
+                f"ดึงข้อมูล Binance ไม่สำเร็จ (รอบที่ {round_no + 1}/{total_rounds}) "
+                f"หน่วงเวลา {delay} วินาทีก่อนลองใหม่: {last_err}"
+            )
+            time.sleep(delay)
+    raise RuntimeError(
+        f"ดึงข้อมูล Binance ไม่สำเร็จหลังลองทั้งหมด {total_rounds} รอบ: {last_err}"
+    )
 
 
 def ema_series(values, period):
@@ -535,9 +570,17 @@ def build_flex_message(
     }
 
 
+def require_env(name):
+    """อ่านค่าตัวแปรสภาพแวดล้อม หากไม่มีค่าให้ raise ทันที พร้อมระบุชื่อที่ขาด"""
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"ตั้งค่า env ไม่ครบ: ไม่พบค่าของ {name}")
+    return value
+
+
 def send_line_flex(flex_payload):
-    token = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]
-    user_id = os.environ["LINE_USER_ID"]
+    token = require_env("LINE_CHANNEL_ACCESS_TOKEN")
+    user_id = require_env("LINE_USER_ID")
     resp = requests.post(
         LINE_PUSH_URL,
         headers={
@@ -630,5 +673,30 @@ def main():
     send_line_flex(flex_msg)
 
 
+def send_line_error(err):
+    token = require_env("LINE_CHANNEL_ACCESS_TOKEN")
+    user_id = require_env("LINE_USER_ID")
+    text = f"btc-indicator-alert รันไม่สำเร็จ: {type(err).__name__}: {err}"
+    resp = requests.post(
+        LINE_PUSH_URL,
+        headers={n            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "to": user_id,
+            "messages": [{"type": "text", "text": text[:2000]}],
+        },
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        try:
+            send_line_error(e)
+        except Exception:
+            pass
+        raise

@@ -16,6 +16,29 @@
 
 หากสั่งรันผ่านบริการภายนอก (เช่น `cron-job.org` รอบ 07:05 น. และ 15:00 น. เวลาไทย) ให้ใช้ Fine-grained PAT ที่เปิดสิทธิ์ `Actions: Read and write` กับ Repo นี้
 
+## การรันทดสอบในเครื่อง (Run locally)
+
+1. ติดตั้ง dependency จาก `requirements.txt`:
+
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+2. ตั้งค่าตัวแปรสภาพแวดล้อม:
+
+   ```bash
+   export LINE_CHANNEL_ACCESS_TOKEN="..."
+   export LINE_USER_ID="..."
+   ```
+
+3. รัน:
+
+   ```bash
+   python main.py
+   ```
+
+> ⚠️ **คำเตือน:** เครื่องมือนี้มีไว้เพื่อติดตามสัญญาณทางเทคนิคเท่านั้น ไม่ใช่คำแนะนำการลงทุน
+
 ## Indicator ที่ใช้คำนวณ
 
 ### 1. CDC ActionZone V3 (`EMA 12` / `EMA 26`)
