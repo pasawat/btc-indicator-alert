@@ -679,7 +679,8 @@ def send_line_error(err):
     text = f"btc-indicator-alert รันไม่สำเร็จ: {type(err).__name__}: {err}"
     resp = requests.post(
         LINE_PUSH_URL,
-        headers={n            "Authorization": f"Bearer {token}",
+        headers={
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         },
         json={
