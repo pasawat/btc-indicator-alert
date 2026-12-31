@@ -162,7 +162,7 @@ class LineTest(unittest.TestCase):
 @mock.patch.dict(os.environ, {"LINE_CHANNEL_ACCESS_TOKEN": "t", "LINE_USER_ID": "u"})
 @mock.patch("main.time.sleep")
 class EndToEndTest(unittest.TestCase):
-    def run_main(self, closes, failures=0):
+    def run_main(self, closes, failures=0, hours=0.1):
         raw = [
             [b["open_time_ms"], "0", str(b["high"]), str(b["low"]), str(b["close"]),
              "0", b["close_time_ms"]]
@@ -171,7 +171,7 @@ class EndToEndTest(unittest.TestCase):
         gets = [requests.ConnectionError()] * failures + [response(200, json.dumps(raw))]
         with mock.patch("main.requests.get", side_effect=gets), mock.patch(
             "main.requests.post", return_value=response(200)
-        ) as post, mock.patch("main.time.time", return_value=NOW_MS / 1000):
+        ) as post, mock.patch("main.time.time", return_value=TODAY_MS / 1000 + hours * 3600):
             main.main()
         return post.call_args.kwargs["json"]["messages"][0]
 
@@ -197,6 +197,53 @@ class EndToEndTest(unittest.TestCase):
         msg = self.run_main(closes + [closes[-1]])  # แท่งท้ายคือแท่งสด
         self.assertIn("Death Cross", msg["altText"])
         self.assertIn("Death Cross", json.dumps(msg["contents"], ensure_ascii=False))
+
+    def test_afternoon_card_drops_closed_candle_alerts(self, _sleep):
+        death = list(UP)
+        while not zone(death)["death"]:
+            death.append(death[-1] - 3)
+        golden = list(DOWN)
+        while not zone(golden)["golden"]:
+            golden.append(golden[-1] + 3)
+        cases = [
+            (death, "Death Cross"),
+            (golden, "Golden Cross"),
+            (UP + [60, 59], "ยืนยันสี Red"),
+            (DOWN + [260, 261], "ยืนยันสี Green"),
+            (UP + [60], "สัญญาณเปลี่ยนสี"),
+            (UP + [60], "เปลี่ยนสีใหม่"),
+        ]
+        for closes, alert in cases:
+            with self.subTest(alert):
+                closes = closes + [closes[-1]]
+                morning = json.dumps(self.run_main(closes), ensure_ascii=False)
+                noon = json.dumps(self.run_main(closes, hours=8.1), ensure_ascii=False)
+                self.assertIn(alert, morning)
+                self.assertNotIn(alert, noon)
+
+    def test_afternoon_card_leads_with_live_price(self, _sleep):
+        closes = UP + [150]  # แท่งสดกำลังเปลี่ยนสี
+        morning = self.run_main(closes)
+        noon = self.run_main(closes, hours=8.1)
+        self.assertTrue(noon["altText"].startswith("[อัปเดตระหว่างวัน | แท่งสดลุ้นเปลี่ยนสี]"))
+        self.assertNotIn("อัปเดตระหว่างวัน", json.dumps(morning, ensure_ascii=False))
+
+        def texts(part):
+            return json.dumps(part, ensure_ascii=False)
+
+        header = texts(noon["contents"]["header"])
+        self.assertIn("อัปเดตระหว่างวัน", header)
+        self.assertIn("แท่งสดมีแนวโน้มเปลี่ยนสี", header)
+        self.assertLess(header.index("ราคาสดตอนนี้"), header.index("ปิด 07:00 น."))
+        live = "แนวโน้มแท่ง 1D ที่กำลังวิ่งอยู่"
+        self.assertIn(live, texts(noon["contents"]["body"]["contents"][0]))
+        for card in (morning, noon):
+            self.assertEqual(texts(card["contents"]["body"]).count(live), 1)
+
+    def test_intraday_starts_at_noon_thai_time(self, _sleep):
+        hour = 3_600_000
+        self.assertFalse(main.is_intraday(TODAY_MS + 5 * hour - 1, TODAY_MS))
+        self.assertTrue(main.is_intraday(TODAY_MS + 5 * hour, TODAY_MS))
 
 
 if __name__ == "__main__":
