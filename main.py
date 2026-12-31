@@ -20,6 +20,8 @@ DAY_MS = 24 * 60 * 60 * 1000  # ระยะห่างระหว่างแ
 RETRY_DELAYS = (5, 10, 15)  # วินาทีที่หน่วงระหว่างรอบ retry
 BINANCE_TIMEOUT = 10  # วินาทีต่อ request (3 URL x 4 รอบ ต้องจบก่อน timeout 5 นาทีของ workflow)
 LINE_RETRY_DELAYS = (3, 6)  # วินาทีที่หน่วงก่อนส่ง LINE ซ้ำ
+INTRADAY_AFTER_HOURS = 5  # หลังแท่งปิดเกินกี่ชั่วโมงจึงเป็นการ์ดระหว่างวัน (07:00 + 5 = 12:00 น.)
+INTRADAY_COLOR = "#306FB7"  # สีหัวการ์ดระหว่างวัน
 CONFIRM_DAYS = {2, 3}  # วันที่แจ้ง "ยืนยันสี" ของ Green / Red
 
 
@@ -378,6 +380,7 @@ def build_flex_message(
     summary_text,
     accent_color,
     badge_bg,
+    intraday=False,
 ):
     sign = "+" if change_24h_pct >= 0 else ""
     pct_str = f"{sign}{change_24h_pct:.2f}%"
@@ -386,6 +389,12 @@ def build_flex_message(
 
     banners = []
     alt_tags = []
+
+    if intraday:
+        # ป้ายของแท่งปิดแจ้งไปแล้วในรอบเช้า ไม่แสดงซ้ำให้เข้าใจว่าเป็นสัญญาณใหม่
+        golden_cross = death_cross = green_confirm = red_confirm = False
+        az_changed = atr_changed = False
+        alt_tags.append("อัปเดตระหว่างวัน")
 
     if golden_cross:
         banners.append(
@@ -437,10 +446,56 @@ def build_flex_message(
         alt_tags.append("แท่งสดลุ้นเปลี่ยนสี")
 
     prefix = f"[{' | '.join(alt_tags)}] " if alt_tags else ""
-    alt_text = (
-        f"{prefix}[{run_th_str}] BTCUSDT ปิด ${close_price:,.2f} ({pct_str}) "
-        f"| สด ${live_price:,.2f} ({live_pct_str}) | {summary_text}"
-    )
+    close_alt = f"ปิด ${close_price:,.2f} ({pct_str})"
+    live_alt = f"สด ${live_price:,.2f} ({live_pct_str})"
+    prices_alt = f"{live_alt} | {close_alt}" if intraday else f"{close_alt} | {live_alt}"
+    alt_text = f"{prefix}[{run_th_str}] BTCUSDT {prices_alt} | {summary_text}"
+
+    if intraday:
+        title = "BTCUSDT อัปเดตระหว่างวัน"
+        header_color = INTRADAY_COLOR
+        price_lines = [
+            {
+                "type": "text",
+                "text": f"ราคาสดตอนนี้: ${live_price:,.2f} ({live_pct_str} หลังปิดแท่ง)",
+                "size": "sm",
+                "weight": "bold",
+                "color": "#FFFFFF",
+                "margin": "xs",
+                "wrap": True,
+            },
+            {
+                "type": "text",
+                "text": f"ปิด 07:00 น.: ${close_price:,.2f} ({pct_str})",
+                "size": "xs",
+                "color": "#FFFFFFF2",
+                "margin": "xs",
+                "wrap": True,
+            },
+        ]
+    else:
+        title = "BTCUSDT Daily Signal (1D)"
+        header_color = accent_color
+        price_lines = [
+            {
+                "type": "text",
+                "text": f"ปิด 07:00 น.: ${close_price:,.2f} ({pct_str})",
+                "size": "sm",
+                "weight": "bold",
+                "color": "#FFFFFF",
+                "margin": "xs",
+                "wrap": True,
+            },
+            {
+                "type": "text",
+                "text": f"ราคาสดตอนนี้: ${live_price:,.2f} ({live_pct_str} หลังปิดแท่ง)",
+                "size": "xs",
+                "weight": "bold",
+                "color": "#FFFFFFF2",
+                "margin": "xs",
+                "wrap": True,
+            },
+        ]
 
     header_contents = list(banners) + [
         {
@@ -452,30 +507,14 @@ def build_flex_message(
         },
         {
             "type": "text",
-            "text": "BTCUSDT Daily Signal (1D)",
+            "text": title,
             "size": "lg",
             "weight": "bold",
             "color": "#FFFFFF",
             "margin": "xs",
+            **({"wrap": True} if intraday else {}),
         },
-        {
-            "type": "text",
-            "text": f"ปิด 07:00 น.: ${close_price:,.2f} ({pct_str})",
-            "size": "sm",
-            "weight": "bold",
-            "color": "#FFFFFF",
-            "margin": "xs",
-            "wrap": True,
-        },
-        {
-            "type": "text",
-            "text": f"ราคาสดตอนนี้: ${live_price:,.2f} ({live_pct_str} หลังปิดแท่ง)",
-            "size": "xs",
-            "weight": "bold",
-            "color": "#FFFFFFF2",
-            "margin": "xs",
-            "wrap": True,
-        },
+        *price_lines,
         {
             "type": "text",
             "text": f"อ้างอิงแท่งปิดล่าสุด: {candle_close_th_str} น.",
@@ -494,13 +533,38 @@ def build_flex_message(
         live_box_title_color = "#475569"
         live_box_body = "หากราคาทรงตัวแถวนี้จนถึง 07:00 น. พรุ่งนี้ ทั้ง 2 ตัวจะยังอยู่สีเดิม"
 
+    live_box = {
+        "type": "box",
+        "layout": "vertical",
+        "backgroundColor": live_box_bg,
+        "cornerRadius": "8px",
+        "paddingAll": "10px",
+        "contents": [
+            {
+                "type": "text",
+                "text": "แนวโน้มแท่ง 1D ที่กำลังวิ่งอยู่ (ยังไม่ปิดแท่ง)",
+                "size": "xxs",
+                "weight": "bold",
+                "color": live_box_title_color,
+            },
+            {
+                "type": "text",
+                "text": live_box_body,
+                "size": "xs",
+                "color": "#0F172A",
+                "wrap": True,
+                "margin": "xs",
+            },
+        ],
+    }
+
     bubble = {
         "type": "bubble",
         "size": "mega",
         "header": {
             "type": "box",
             "layout": "vertical",
-            "backgroundColor": accent_color,
+            "backgroundColor": header_color,
             "paddingAll": "16px",
             "contents": header_contents,
         },
@@ -510,6 +574,7 @@ def build_flex_message(
             "spacing": "md",
             "paddingAll": "16px",
             "contents": [
+                *([live_box] if intraday else []),
                 {
                     "type": "box",
                     "layout": "vertical",
@@ -536,30 +601,7 @@ def build_flex_message(
                         kv_row("Trail2 (ห่าง)", fmt_dist_from_close(close_price, t2)),
                     ],
                 },
-                {
-                    "type": "box",
-                    "layout": "vertical",
-                    "backgroundColor": live_box_bg,
-                    "cornerRadius": "8px",
-                    "paddingAll": "10px",
-                    "contents": [
-                        {
-                            "type": "text",
-                            "text": "แนวโน้มแท่ง 1D ที่กำลังวิ่งอยู่ (ยังไม่ปิดแท่ง)",
-                            "size": "xxs",
-                            "weight": "bold",
-                            "color": live_box_title_color,
-                        },
-                        {
-                            "type": "text",
-                            "text": live_box_body,
-                            "size": "xs",
-                            "color": "#0F172A",
-                            "wrap": True,
-                            "margin": "xs",
-                        },
-                    ],
-                },
+                *([] if intraday else [live_box]),
                 {
                     "type": "box",
                     "layout": "vertical",
@@ -660,6 +702,11 @@ def push_line(message):
     raise RuntimeError(error)
 
 
+def is_intraday(now_ms, last_close_ms):
+    """รอบระหว่างวัน = ผ่านเวลาปิดแท่งล่าสุดมาแล้วตั้งแต่ INTRADAY_AFTER_HOURS ชั่วโมง"""
+    return now_ms - last_close_ms >= INTRADAY_AFTER_HOURS * 60 * 60 * 1000
+
+
 def main():
     bars, live_bar = fetch_klines_with_live()
     last_bar = bars[-1]
@@ -671,7 +718,8 @@ def main():
     live_price = live_bar["close"]
     live_vs_close_pct = ((live_price - close_price) / close_price) * 100.0
 
-    now_th = datetime.now(TH_TZ)
+    now_ms = int(time.time() * 1000)
+    now_th = datetime.fromtimestamp(now_ms / 1000, tz=TH_TZ)
     run_th_str = now_th.strftime("%d/%m/%Y %H:%M")
 
     candle_close_th = datetime.fromtimestamp(
@@ -737,6 +785,7 @@ def main():
         summary_text=summary_text,
         accent_color=accent_color,
         badge_bg=badge_bg,
+        intraday=is_intraday(now_ms, last_bar["close_time_ms"] + 1),
     )
     push_line(flex_msg)
 
