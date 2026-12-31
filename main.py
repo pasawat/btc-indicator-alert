@@ -1,11 +1,13 @@
 import os
 import time
+import uuid
 from datetime import datetime, timezone, timedelta
 import requests
 
 BINANCE_URLS = [
     "https://" + "data-api.binance.vision" + "/api/v3/klines",
-    "https://" + "binance.com" + "/api/v3/klines",
+    "https://" + "api-gcp.binance.com" + "/api/v3/klines",
+    "https://" + "api.binance.com" + "/api/v3/klines",
 ]
 LINE_PUSH_URL = "https://" + "api.line.me" + "/v2/bot/message/push"
 BINANCE_TRADE_URL = "https://" + "binance.com" + "/en/trade/BTC_USDT?type=spot"
@@ -14,7 +16,11 @@ SYMBOL = "BTCUSDT"
 INTERVAL = "1d"
 LIMIT = 300
 TH_TZ = timezone(timedelta(hours=7))
+DAY_MS = 24 * 60 * 60 * 1000  # ระยะห่างระหว่างแท่ง 1D
 RETRY_DELAYS = (5, 10, 15)  # วินาทีที่หน่วงระหว่างรอบ retry
+BINANCE_TIMEOUT = 10  # วินาทีต่อ request (3 URL x 4 รอบ ต้องจบก่อน timeout 5 นาทีของ workflow)
+LINE_RETRY_DELAYS = (3, 6)  # วินาทีที่หน่วงก่อนส่ง LINE ซ้ำ
+CONFIRM_DAYS = {2, 3}  # วันที่แจ้ง "ยืนยันสี" ของ Green / Red
 
 
 def parse_kline(k):
@@ -27,7 +33,7 @@ def parse_kline(k):
     }
 
 
-def validate_klines(closed, live):
+def validate_klines(closed, live, now_ms=None):
     """ตรวจความถูกต้องของข้อมูลแท่งเทียนก่อนนำไปคำนวณ (เกิดข้อผิดพลาด = ข้อมูลไม่น่าเชื่อถือ)"""
     if len(closed) < 60:
         raise ValueError(
@@ -39,6 +45,15 @@ def validate_klines(closed, live):
             raise ValueError(
                 f"ลำดับเวลาแท่งเทียนไม่ถูกต้อง: open_time_ms ไม่เรียงจากเก่าไปใหม่แบบเพิ่มขึ้นตลอด (ตำแหน่งที่ {i})"
             )
+        if times[i] - times[i - 1] != DAY_MS:
+            raise ValueError(
+                f"แท่งเทียนไม่ต่อเนื่อง: ระยะห่างไม่เท่ากับ 1 วัน (ตำแหน่งที่ {i})"
+            )
+    # แท่งสุดท้ายต้องยังไม่ปิด ไม่เช่นนั้นข้อมูลเก่า หรือ Binance ยังไม่ขึ้นแท่งใหม่ตอน 07:00 น.
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    if live["close_time_ms"] < now_ms:
+        raise ValueError("ข้อมูลไม่ล่าสุด: แท่งสุดท้ายปิดไปแล้ว ยังไม่ใช่แท่งที่กำลังวิ่ง")
     for b in closed + [live]:
         if b["close"] <= 0:
             raise ValueError(f"ราคาปิดผิดปกติ: close ต้องมากกว่า 0 (close={b['close']})")
@@ -55,7 +70,7 @@ def fetch_klines_with_live():
     for round_no in range(total_rounds):
         for url in BINANCE_URLS:
             try:
-                r = requests.get(url, params=params, timeout=15)
+                r = requests.get(url, params=params, timeout=BINANCE_TIMEOUT)
                 r.raise_for_status()
                 raw = r.json()
                 closed = [parse_kline(k) for k in raw[:-1]]
@@ -118,17 +133,18 @@ def calc_action_zone(bars):
     def zone_at(i):
         c, f, s = closes[i], ema12[i], ema26[i]
         bull = f > s
-        if bull and c > f:
-            return "green", "🟢 Green (ขาขึ้นเต็มตัว)"
-        if bull and c <= f and c > s:
-            return "blue", "🔵 Blue (พักตัวในขาขึ้น)"
-        if bull and c <= s:
-            return "aqua", "🩵 Aqua (ย่อลึกในขาขึ้น)"
-        if (not bull) and c < f:
+        # ชื่อสีตามต้นฉบับ CDC ActionZone V3 2020 (piriya33)
+        if bull:
+            if c > f:
+                return "green", "🟢 Green (ขาขึ้นเต็มตัว)"
+            if c > s:
+                return "yellow", "🟡 Yellow (พักตัวในขาขึ้น)"
+            return "orange", "🟠 Orange (ย่อลึกในขาขึ้น)"
+        if c < f:
             return "red", "🔴 Red (ขาลงเต็มตัว)"
-        if (not bull) and c >= f and c < s:
-            return "orange", "🟠 Orange (เด้งในขาลง)"
-        return "yellow", "🟡 Yellow (ดีดแรงในขาลง)"
+        if c < s:
+            return "aqua", "🩵 Aqua (เด้งในขาลง)"
+        return "blue", "🔵 Blue (ดีดแรงในขาลง)"
 
     states = [zone_at(i) for i in range(len(bars))]
     now_key, now_label = states[-1]
@@ -137,7 +153,9 @@ def calc_action_zone(bars):
     streak_days = count_streak([k for k, _ in states])
 
     golden_cross = (ema12[-2] <= ema26[-2]) and (ema12[-1] > ema26[-1])
-    green_confirm = (now_key == "green") and (streak_days in {2, 3})
+    death_cross = (ema12[-2] >= ema26[-2]) and (ema12[-1] < ema26[-1])
+    green_confirm = (now_key == "green") and (streak_days in CONFIRM_DAYS)
+    red_confirm = (now_key == "red") and (streak_days in CONFIRM_DAYS)
 
     ema_gap_pct = ((ema12[-1] - ema26[-1]) / ema26[-1]) * 100.0
     if ema12[-1] > ema26[-1]:
@@ -152,7 +170,9 @@ def calc_action_zone(bars):
         changed,
         streak_days,
         golden_cross,
+        death_cross,
         green_confirm,
+        red_confirm,
         ema12[-1],
         ema26[-1],
         ema_trend,
@@ -219,7 +239,7 @@ def calc_atr_trailing_stop(bars, fast_len=5, fast_mult=0.5, slow_len=10, slow_mu
 
 
 def summarize_combined(az_key, atr_key):
-    az_bull_trend = az_key in {"green", "blue", "aqua"}
+    az_bull_trend = az_key in {"green", "yellow", "orange"}
     atr_bull = atr_key in {"green", "bull_wick"}
 
     if az_key == "green" and atr_key == "green":
@@ -230,7 +250,9 @@ def summarize_combined(az_key, atr_key):
         return "เริ่มฟื้นตัว — ATR ตัดขึ้นไวกว่า รอ ActionZone ยืนยันตาม", "#0369A1", "#E0F2FE"
     if az_key == "red" and atr_key == "red":
         return "Strong Bear — ทั้งสองระบบยืนยันแนวโน้มขาลง", "#B91C1C", "#FEE2E2"
-    return "แกว่งตัว / รอเลือกทาง — สัญญาณทั้งสองตัวยังไม่เรียงตัวเต็มที่", "#475569", "#F1F5F9"
+    if az_bull_trend:
+        return "ขาขึ้นแต่ยังไม่เต็มแรง — ทั้งสองระบบอยู่ฝั่งขาขึ้น แต่มีสัญญาณย่อตัว", "#43938F", "#E6F2F1"
+    return "ขาลงแต่เริ่มมีแรงเด้ง — ทั้งสองระบบยังอยู่ฝั่งขาลง", "#DA3832", "#FBE9E8"
 
 
 def kv_row(label, value):
@@ -239,7 +261,14 @@ def kv_row(label, value):
         "layout": "horizontal",
         "margin": "xs",
         "contents": [
-            {"type": "text", "text": label, "size": "xs", "color": "#64748B", "flex": 4},
+            {
+                "type": "text",
+                "text": label,
+                "size": "xs",
+                "color": "#64748B",
+                "wrap": True,
+                "flex": 4,
+            },
             {
                 "type": "text",
                 "text": value,
@@ -334,7 +363,9 @@ def build_flex_message(
     az_changed,
     az_streak,
     golden_cross,
+    death_cross,
     green_confirm,
+    red_confirm,
     ema12,
     ema26,
     ema_trend,
@@ -362,6 +393,12 @@ def build_flex_message(
         )
         alt_tags.append("Golden Cross")
 
+    if death_cross:
+        banners.append(
+            alert_banner("Death Cross: EMA12 ตัดลงใต้ EMA26", "#DA3832", "#FFFFFF")
+        )
+        alt_tags.append("Death Cross")
+
     if green_confirm:
         banners.append(
             alert_banner(
@@ -369,6 +406,14 @@ def build_flex_message(
             )
         )
         alt_tags.append(f"Green วันที่ {az_streak}")
+
+    if red_confirm:
+        banners.append(
+            alert_banner(
+                f"ยืนยันสี Red ต่อเนื่องครบวันที่ {az_streak}", "#FBE9E8", "#DA3832"
+            )
+        )
+        alt_tags.append(f"Red วันที่ {az_streak}")
 
     if az_changed or atr_changed:
         changed_names = []
@@ -475,7 +520,7 @@ def build_flex_message(
                         kv_row("วันก่อนหน้า", az_prev),
                         kv_row("ทิศทางเส้น EMA", ema_trend),
                         kv_row("EMA12", f"${ema12:,.0f}"),
-                        kv_row("EMA26 (ระยะห่าง)", fmt_dist_from_close(close_price, ema26)),
+                        kv_row("EMA26 (ห่าง)", fmt_dist_from_close(close_price, ema26)),
                     ],
                 },
                 {"type": "separator", "color": "#E2E8F0"},
@@ -488,7 +533,7 @@ def build_flex_message(
                         kv_row("ต่อเนื่อง", f"วันที่ {atr_streak} ในสีปัจจุบัน"),
                         kv_row("วันก่อนหน้า", atr_prev),
                         kv_row("Trail1", f"${t1:,.0f}"),
-                        kv_row("Trail2 (ระยะห่าง)", fmt_dist_from_close(close_price, t2)),
+                        kv_row("Trail2 (ห่าง)", fmt_dist_from_close(close_price, t2)),
                     ],
                 },
                 {
@@ -578,22 +623,41 @@ def require_env(name):
     return value
 
 
-def send_line_flex(flex_payload):
+def push_line(message):
+    """ส่งข้อความเข้า LINE และส่งซ้ำเมื่อเครือข่ายล่มหรือ LINE ตอบ 5xx
+
+    ใช้ X-Line-Retry-Key เดิมทุกครั้ง เพื่อไม่ให้ได้รับข้อความซ้ำ
+    """
     token = require_env("LINE_CHANNEL_ACCESS_TOKEN")
     user_id = require_env("LINE_USER_ID")
-    resp = requests.post(
-        LINE_PUSH_URL,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "to": user_id,
-            "messages": [flex_payload],
-        },
-        timeout=15,
-    )
-    resp.raise_for_status()
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "X-Line-Retry-Key": str(uuid.uuid4()),
+    }
+    attempts = len(LINE_RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            resp = requests.post(
+                LINE_PUSH_URL,
+                headers=headers,
+                json={"to": user_id, "messages": [message]},
+                timeout=15,
+            )
+        except (requests.ConnectionError, requests.Timeout) as e:
+            error = f"เชื่อมต่อ LINE ไม่สำเร็จ: {type(e).__name__}"
+        else:
+            if resp.status_code < 300:
+                return
+            if resp.status_code == 409 and attempt > 0:
+                return  # LINE รับข้อความจากรอบก่อนไปแล้ว
+            error = f"LINE ตอบ HTTP {resp.status_code}: {resp.text[:300]}"
+            if resp.status_code < 500:
+                raise RuntimeError(error)
+        if attempt < len(LINE_RETRY_DELAYS):
+            print(f"{error} (ครั้งที่ {attempt + 1}/{attempts}) กำลังลองใหม่")
+            time.sleep(LINE_RETRY_DELAYS[attempt])
+    raise RuntimeError(error)
 
 
 def main():
@@ -622,7 +686,9 @@ def main():
         az_changed,
         az_streak,
         golden_cross,
+        death_cross,
         green_confirm,
+        red_confirm,
         ema12,
         ema26,
         ema_trend,
@@ -656,7 +722,9 @@ def main():
         az_changed=az_changed,
         az_streak=az_streak,
         golden_cross=golden_cross,
+        death_cross=death_cross,
         green_confirm=green_confirm,
+        red_confirm=red_confirm,
         ema12=ema12,
         ema26=ema26,
         ema_trend=ema_trend,
@@ -670,26 +738,12 @@ def main():
         accent_color=accent_color,
         badge_bg=badge_bg,
     )
-    send_line_flex(flex_msg)
+    push_line(flex_msg)
 
 
 def send_line_error(err):
-    token = require_env("LINE_CHANNEL_ACCESS_TOKEN")
-    user_id = require_env("LINE_USER_ID")
     text = f"btc-indicator-alert รันไม่สำเร็จ: {type(err).__name__}: {err}"
-    resp = requests.post(
-        LINE_PUSH_URL,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "to": user_id,
-            "messages": [{"type": "text", "text": text[:2000]}],
-        },
-        timeout=15,
-    )
-    resp.raise_for_status()
+    push_line({"type": "text", "text": text[:2000]})
 
 
 if __name__ == "__main__":
@@ -698,6 +752,6 @@ if __name__ == "__main__":
     except Exception as e:
         try:
             send_line_error(e)
-        except Exception:
-            pass
+        except Exception as notify_err:
+            print(f"ส่งแจ้งเตือนข้อผิดพลาดเข้า LINE ไม่สำเร็จ: {notify_err}")
         raise
