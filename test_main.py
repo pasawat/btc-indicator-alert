@@ -182,6 +182,14 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(msg["type"], "flex")
         self.assertLessEqual(len(msg["altText"]), 400)
 
+    def test_row_labels_are_short_and_wrap(self, _sleep):
+        card = json.dumps(self.run_main(UP)["contents"], ensure_ascii=False)
+        self.assertIn('"EMA26 (ห่าง)"', card)
+        self.assertIn('"Trail2 (ห่าง)"', card)
+        self.assertNotIn("(ระยะห่าง)", card)
+        for cell in main.kv_row("label", "value")["contents"]:
+            self.assertTrue(cell["wrap"])
+
     def test_death_cross_reaches_the_card(self, _sleep):
         closes = list(UP)
         while not zone(closes)["death"]:

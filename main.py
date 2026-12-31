@@ -261,7 +261,14 @@ def kv_row(label, value):
         "layout": "horizontal",
         "margin": "xs",
         "contents": [
-            {"type": "text", "text": label, "size": "xs", "color": "#64748B", "flex": 4},
+            {
+                "type": "text",
+                "text": label,
+                "size": "xs",
+                "color": "#64748B",
+                "wrap": True,
+                "flex": 4,
+            },
             {
                 "type": "text",
                 "text": value,
@@ -513,7 +520,7 @@ def build_flex_message(
                         kv_row("วันก่อนหน้า", az_prev),
                         kv_row("ทิศทางเส้น EMA", ema_trend),
                         kv_row("EMA12", f"${ema12:,.0f}"),
-                        kv_row("EMA26 (ระยะห่าง)", fmt_dist_from_close(close_price, ema26)),
+                        kv_row("EMA26 (ห่าง)", fmt_dist_from_close(close_price, ema26)),
                     ],
                 },
                 {"type": "separator", "color": "#E2E8F0"},
@@ -526,7 +533,7 @@ def build_flex_message(
                         kv_row("ต่อเนื่อง", f"วันที่ {atr_streak} ในสีปัจจุบัน"),
                         kv_row("วันก่อนหน้า", atr_prev),
                         kv_row("Trail1", f"${t1:,.0f}"),
-                        kv_row("Trail2 (ระยะห่าง)", fmt_dist_from_close(close_price, t2)),
+                        kv_row("Trail2 (ห่าง)", fmt_dist_from_close(close_price, t2)),
                     ],
                 },
                 {
